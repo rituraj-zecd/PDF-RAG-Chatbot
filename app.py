@@ -2,20 +2,22 @@
 import streamlit as st
 import pymupdf
 import hashlib
-import os
+import shutil
+import uuid
+import re
+
 from pathlib import Path
 
-from config import DOCUMENTS_DIR
+from config import get_session_documents_dir
 from ingestion import ingest_pdf
 from answer import generate_answer
 from image_handler import analyze_image
-from vector_db import delete_document_chunks
-from checkpoint import delete_document_records
+from vector_db import delete_document_chunks, delete_session_collection
 
 
-# --------------------------------
-# Configuration
-# --------------------------------
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="Your AI Assistant",
@@ -23,12 +25,21 @@ st.set_page_config(
     layout="wide"
 )
 
-DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
 
+# --------------------------------------------------
+# SESSION MANAGEMENT
+# --------------------------------------------------
 
-# --------------------------------
-# Session State
-# --------------------------------
+# Keep the session ID in the URL so refreshing the
+# browser does not create a new session.
+
+if "session_id" not in st.query_params:
+    st.query_params["session_id"] = str(uuid.uuid4())
+
+session_id = st.query_params["session_id"]
+
+session_documents_dir = get_session_documents_dir(session_id)
+
 
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
@@ -36,215 +47,172 @@ if "chat_history" not in st.session_state:
 if "pending_delete" not in st.session_state:
     st.session_state.pending_delete = None
 
+if "confirm_clear_session" not in st.session_state:
+    st.session_state.confirm_clear_session = False
 
-# --------------------------------
-# Helper: Get PDF Information
-# --------------------------------
+
+# --------------------------------------------------
+# PDF HELPER FUNCTIONS
+# --------------------------------------------------
 
 def get_pdf_info(pdf_path):
+    """Get basic information about a PDF."""
 
     try:
-        with pymupdf.open(pdf_path) as pdf:
-            page_count = len(pdf)
+        pdf_document = pymupdf.open(pdf_path)
 
-        file_size = os.path.getsize(pdf_path) / (1024 * 1024)
+        info = {
+            "pages": len(pdf_document),
+            "size": round(pdf_path.stat().st_size / 1024, 2)
+        }
 
-        return page_count, file_size
+        pdf_document.close()
+
+        return info
 
     except Exception:
-        return 0, 0
+        return {
+            "pages": 0,
+            "size": 0
+        }
 
-
-# --------------------------------
-# Helper: Calculate PDF Hash
-# --------------------------------
-
-def calculate_file_hash(pdf_path):
-
-    sha256 = hashlib.sha256()
-
-    with open(pdf_path, "rb") as file:
-
-        for block in iter(
-            lambda: file.read(1024 * 1024),
-            b""
-        ):
-            sha256.update(block)
-
-    return sha256.hexdigest()
-
-
-# --------------------------------
-# Helper: Save Uploaded PDFs
-# --------------------------------
 
 def save_uploaded_files(uploaded_files):
+    """Save uploaded PDFs inside the current session folder."""
 
-    saved_count = 0
+    saved_files = []
 
     for uploaded_file in uploaded_files:
 
         file_bytes = uploaded_file.getvalue()
 
-        file_hash = hashlib.sha256(
-            file_bytes
-        ).hexdigest()
+        file_hash = hashlib.sha256(file_bytes).hexdigest()
 
-        existing_files = list(
-            DOCUMENTS_DIR.glob(
-                f"{file_hash[:12]}_*.pdf"
-            )
+        # Clean the filename
+        safe_name = re.sub(
+            r"[^a-zA-Z0-9._-]",
+            "_",
+            uploaded_file.name
         )
 
-        if existing_files:
+        file_name = f"{file_hash[:12]}_{safe_name}"
 
-            st.info(
-                f"{uploaded_file.name} is already uploaded."
-            )
+        file_path = session_documents_dir / file_name
 
+        if file_path.exists():
             continue
 
-        safe_name = Path(uploaded_file.name).name
-
-        final_name = f"{file_hash[:12]}_{safe_name}"
-
-        save_path = DOCUMENTS_DIR / final_name
-
-        with open(save_path, "wb") as file:
+        with open(file_path, "wb") as file:
             file.write(file_bytes)
 
-        saved_count += 1
+        saved_files.append(file_path)
 
-    return saved_count
+    return saved_files
 
-
-# --------------------------------
-# Helper: Delete PDF
-# --------------------------------
 
 def delete_pdf(pdf_path):
+    """Delete a PDF and its corresponding Qdrant chunks."""
 
-    # Calculate the same hash used during ingestion
-    file_hash = calculate_file_hash(pdf_path)
+    document_id = f"doc_{pdf_path.stem}"
 
-    # Use the document ID format from ingestion.py
-    document_id = f"doc_{file_hash}"
+    delete_document_chunks(
+        document_id=document_id,
+        session_id=session_id
+    )
 
-    # Delete Qdrant chunks
-    delete_document_chunks(document_id)
-
-    # Delete SQLite checkpoint records
-    delete_document_records(document_id)
-
-    # Delete original PDF
-    pdf_path.unlink()
+    if pdf_path.exists():
+        pdf_path.unlink()
 
 
-# --------------------------------
-# UI: Header
-# --------------------------------
+# --------------------------------------------------
+# CLEAR SESSION
+# --------------------------------------------------
 
-st.title("📚AI Assistant")
+def clear_current_session():
+    """Remove current session's documents, embeddings and chat."""
+
+    delete_session_collection(session_id)
+
+    if session_documents_dir.exists():
+        shutil.rmtree(session_documents_dir)
+
+    session_documents_dir.mkdir(parents=True, exist_ok=True)
+
+    st.session_state.chat_history = []
+    st.session_state.pending_delete = None
+    st.session_state.confirm_clear_session = False
+
+    st.success("Your session has been cleared!")
+
+
+# --------------------------------------------------
+# APPLICATION UI
+# --------------------------------------------------
+
+st.title("📚 Your AI Assistant")
 
 st.write(
-    "Upload PDFs and ask questions "
-    "using your documents or general knowledge."
+    "Upload your PDF documents, process them, "
+    "and ask questions using AI."
 )
 
-st.divider()
 
+# --------------------------------------------------
+# PDF UPLOAD
+# --------------------------------------------------
 
-# --------------------------------
-# UI: PDF Upload
-# --------------------------------
-
-st.subheader("1. Upload PDF Documents")
+st.header("1. Upload PDF Documents")
 
 uploaded_files = st.file_uploader(
-    "Select one or multiple PDF files",
+    "Choose PDF files",
     type=["pdf"],
-    accept_multiple_files=True
+    accept_multiple_files=True,
+    key="pdf_uploader"
 )
+
 
 if uploaded_files:
 
-    st.write("### Selected files")
-
-    for uploaded_file in uploaded_files:
-
-        file_size = uploaded_file.size / (1024 * 1024)
-
-        st.write(
-            f"📄 {uploaded_file.name} - "
-            f"{file_size:.2f} MB"
-        )
-
-    if st.button(
-        "Add PDFs to Documents",
-        type="primary"
-    ):
+    if st.button("Add PDFs to Documents"):
 
         try:
+            saved_files = save_uploaded_files(uploaded_files)
 
-            saved_count = save_uploaded_files(
-                uploaded_files
-            )
-
-            if saved_count:
-
+            if saved_files:
                 st.success(
-                    f"{saved_count} PDF(s) saved successfully!"
+                    f"{len(saved_files)} PDF(s) uploaded successfully!"
                 )
+            else:
+                st.info("These PDFs are already uploaded.")
 
             st.rerun()
 
-        except Exception as error:
-
-            st.error(f"Upload failed: {error}")
-
-
-st.divider()
+        except Exception as e:
+            st.error(f"Error uploading PDFs: {e}")
 
 
-# --------------------------------
-# UI: Uploaded Documents
-# --------------------------------
+# --------------------------------------------------
+# DISPLAY UPLOADED PDFS
+# --------------------------------------------------
 
-st.subheader("2. Uploaded Documents")
+st.header("2. Uploaded Documents")
 
-pdf_files = sorted(
-    DOCUMENTS_DIR.glob("*.pdf")
-)
+pdf_files = sorted(session_documents_dir.glob("*.pdf"))
 
-if not pdf_files:
+if pdf_files:
 
-    st.info("No PDF documents uploaded yet.")
-
-else:
-
-    total_pages = 0
-    total_size = 0
-
-    st.write(f"Total documents: {len(pdf_files)}")
-
-    # Display each PDF with its own Delete button
     for pdf_path in pdf_files:
 
-        page_count, file_size = get_pdf_info(pdf_path)
-
-        total_pages += page_count
-        total_size += file_size
+        info = get_pdf_info(pdf_path)
 
         col1, col2, col3 = st.columns([5, 2, 1])
 
         with col1:
-
             st.write(f"📄 **{pdf_path.name}**")
 
         with col2:
-
-            st.write(
-                f"{page_count} pages | {file_size:.2f} MB"
+            st.caption(
+                f"{info['pages']} pages | {info['size']} KB"
             )
 
         with col3:
@@ -253,226 +221,184 @@ else:
                 "Delete",
                 key=f"delete_{pdf_path.name}"
             ):
+                st.session_state.pending_delete = pdf_path.name
 
-                st.session_state.pending_delete = str(pdf_path)
-
-                st.rerun()
-
-        # Confirmation section
-        if st.session_state.pending_delete == str(pdf_path):
+        # Confirm individual PDF deletion
+        if st.session_state.pending_delete == pdf_path.name:
 
             st.warning(
-                f"Are you sure you want to delete "
-                f"{pdf_path.name}?"
+                f"Are you sure you want to delete {pdf_path.name}?"
             )
 
             confirm_col, cancel_col = st.columns(2)
 
             with confirm_col:
-
                 if st.button(
-                    "Yes, Delete",
-                    key=f"confirm_{pdf_path.name}",
-                    type="primary"
+                    "Confirm Delete",
+                    key=f"confirm_{pdf_path.name}"
                 ):
 
                     try:
-
                         delete_pdf(pdf_path)
 
                         st.session_state.pending_delete = None
 
-                        st.success(
-                            f"{pdf_path.name} deleted successfully!"
-                        )
-
+                        st.success("PDF deleted successfully!")
                         st.rerun()
 
-                    except Exception as error:
-
-                        st.error(
-                            f"Unable to delete PDF: {error}"
-                        )
+                    except Exception as e:
+                        st.error(f"Error deleting PDF: {e}")
 
             with cancel_col:
-
                 if st.button(
                     "Cancel",
                     key=f"cancel_{pdf_path.name}"
                 ):
-
                     st.session_state.pending_delete = None
-
                     st.rerun()
 
-    # Document statistics
-    col1, col2, col3 = st.columns(3)
-
-    col1.metric("Total PDFs", len(pdf_files))
-    col2.metric("Total Pages", total_pages)
-    col3.metric("Total Size", f"{total_size:.2f} MB")
-
-    st.divider()
+else:
+    st.info("No PDFs uploaded yet.")
 
 
-    # --------------------------------
-    # UI: Ingestion
-    # --------------------------------
+# --------------------------------------------------
+# PROCESS PDFs
+# --------------------------------------------------
 
-    st.subheader("3. Process PDF Documents")
+st.header("3. Process Documents")
 
-    st.write(
-        "Click below to extract text, create chunks, "
-        "generate embeddings and store them in Qdrant."
-    )
+if pdf_files:
 
-    if st.button(
-        "Process All PDFs",
-        type="primary"
-    ):
+    if st.button("Process All PDFs"):
 
         progress_bar = st.progress(0)
 
-        success_count = 0
-        failed_count = 0
+        status_text = st.empty()
+
+        successful = 0
+        failed = 0
 
         for index, pdf_path in enumerate(pdf_files):
 
-            st.write(
-                f"Processing: **{pdf_path.name}**"
+            status_text.write(
+                f"Processing: {pdf_path.name}"
             )
 
             try:
 
                 ingest_pdf(
-                    pdf_path=pdf_path
+                    pdf_path=pdf_path,
+                    session_id=session_id
                 )
 
-                success_count += 1
+                successful += 1
 
-                st.success(
-                    f"{pdf_path.name} processed successfully!"
-                )
+            except Exception as e:
 
-            except Exception as error:
-
-                failed_count += 1
+                failed += 1
 
                 st.error(
-                    f"Failed to process {pdf_path.name}: {error}"
+                    f"Error processing {pdf_path.name}: {e}"
                 )
 
             progress_bar.progress(
                 (index + 1) / len(pdf_files)
             )
 
-        st.write("---")
+        status_text.empty()
 
-        st.write(
-            f"Successfully processed: {success_count}"
-        )
+        if successful:
+            st.success(
+                f"{successful} PDF(s) processed successfully!"
+            )
 
-        st.write(
-            f"Failed documents: {failed_count}"
-        )
-
-
-st.divider()
-
-
-# --------------------------------
-# UI: Chat Section
-# --------------------------------
-
-st.subheader("4. Ask Your Questions")
-
-st.write(
-    "Ask questions about your uploaded textbooks "
-    "or other general topics."
-)
+        if failed:
+            st.warning(
+                f"{failed} PDF(s) could not be processed."
+            )
 
 
-# --------------------------------
-# Display Previous Conversation
-# --------------------------------
+# --------------------------------------------------
+# CHAT HISTORY
+# --------------------------------------------------
+
+st.header("4. Chat with Your Documents")
 
 for message in st.session_state.chat_history:
 
     with st.chat_message(message["role"]):
 
-        st.write(message["content"])
+        st.markdown(message["content"])
 
         if message["role"] == "assistant":
 
             st.caption(
-                f"Source: {message['source']}"
+                f"Source: {message.get('source', 'Unknown')}"
             )
 
-            for citation in message["citations"]:
+            citations = message.get("citations", [])
 
-                st.caption(
-                    f"📄 {citation['document']} "
-                    f"- Page {citation['page']}"
-                )
+            if citations:
 
+                with st.expander("View Sources"):
 
-# --------------------------------
-# New Chat Input with Image Upload
-# --------------------------------
+                    for citation in citations:
 
-col1, col2 = st.columns([5, 1])
+                        document_name = citation.get(
+                            "document_name",
+                            citation.get("document", "Document")
+                        )
 
-with col1:
+                        page_number = citation.get(
+                            "page_number",
+                            citation.get("page", "?")
+                        )
 
-    question = st.chat_input(
-        "Ask something ..."
-    )
-
-with col2:
-
-    uploaded_image = st.file_uploader(
-        "Image",
-        type=["png", "jpg", "jpeg"],
-        key="chat_image",
-        label_visibility="collapsed"
-    )
+                        st.write(
+                            f"📄 {document_name} — Page {page_number}"
+                        )
 
 
-# --------------------------------
-# Process User Question
-# --------------------------------
+# --------------------------------------------------
+# IMAGE UPLOAD
+# --------------------------------------------------
+
+uploaded_image = st.file_uploader(
+    "Upload an image (optional)",
+    type=["png", "jpg", "jpeg"],
+    key="chat_image"
+)
+
+
+# --------------------------------------------------
+# CHAT INPUT
+# --------------------------------------------------
+
+question = st.chat_input("Ask your question...")
+
 
 if question:
 
+    # Display user question
+    st.session_state.chat_history.append({
+        "role": "user",
+        "content": question
+    })
+
     with st.chat_message("user"):
+        st.markdown(question)
 
-        st.write(question)
-
-        if uploaded_image:
-
-            st.image(
-                uploaded_image,
-                caption="Uploaded image",
-                width=350
-            )
-
+    # Generate assistant response
     with st.chat_message("assistant"):
 
-        with st.spinner("Thinking..."):
+        with st.spinner("Generating answer..."):
 
             try:
 
-                # Image-based question
                 if uploaded_image:
 
-                    from PIL import Image
-
-                    image = Image.open(
-                        uploaded_image
-                    ).convert("RGB")
-
                     answer = analyze_image(
-                        image=image,
+                        image=uploaded_image,
                         question=question
                     )
 
@@ -482,41 +408,118 @@ if question:
                         "citations": []
                     }
 
-                # Text-based question
                 else:
 
-                    result = generate_answer(question)
-
-                # Display answer
-                st.write(result["answer"])
-
-                st.caption(
-                    f"Source: {result['source']}"
-                )
-
-                # Display citations
-                for citation in result["citations"]:
-
-                    st.caption(
-                        f"📄 {citation['document']} "
-                        f"- Page {citation['page']}"
+                    result = generate_answer(
+                        question=question,
+                        session_id=session_id
                     )
 
-                # Save conversation
-                st.session_state.chat_history.append({
-                    "role": "user",
-                    "content": question
-                })
+                st.markdown(result["answer"])
 
+                st.caption(
+                    f"Source: {result.get('source', 'Unknown')}"
+                )
+
+                citations = result.get("citations", [])
+
+                if citations:
+
+                    with st.expander("View Sources"):
+
+                        for citation in citations:
+
+                            document_name = citation.get(
+                                "document_name",
+                                "Document"
+                            )
+
+                            page_number = citation.get(
+                                "page_number",
+                                "?"
+                            )
+
+                            st.write(
+                                f"📄 {document_name} — Page {page_number}"
+                            )
+
+                # Save assistant response
                 st.session_state.chat_history.append({
                     "role": "assistant",
                     "content": result["answer"],
-                    "source": result["source"],
-                    "citations": result["citations"]
+                    "source": result.get("source", "Unknown"),
+                    "citations": citations
                 })
 
-            except Exception as error:
+            except Exception as e:
 
-                st.error(
-                    f"Unable to generate answer: {error}"
-                )
+                error_message = f"Something went wrong: {e}"
+
+                st.error(error_message)
+
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": error_message,
+                    "source": "Error",
+                    "citations": []
+                })
+
+
+# --------------------------------------------------
+# CLEAR CHAT
+# --------------------------------------------------
+
+if st.session_state.chat_history:
+
+    if st.button("Clear Chat History"):
+
+        st.session_state.chat_history = []
+
+        st.rerun()
+
+
+# --------------------------------------------------
+# CLEAR ENTIRE SESSION
+# --------------------------------------------------
+
+st.divider()
+
+st.header("Clear Session")
+
+st.write(
+    "This will delete your uploaded PDFs, their embeddings, "
+    "and your chat history."
+)
+
+if not st.session_state.confirm_clear_session:
+
+    if st.button("Clear Entire Session"):
+
+        st.session_state.confirm_clear_session = True
+        st.rerun()
+
+else:
+
+    st.warning(
+        "Are you sure? This action cannot be undone."
+    )
+
+    confirm_col, cancel_col = st.columns(2)
+
+    with confirm_col:
+
+        if st.button("Yes, Clear Everything"):
+
+            try:
+                clear_current_session()
+                st.rerun()
+
+            except Exception as e:
+                st.error(f"Error clearing session: {e}")
+
+    with cancel_col:
+
+        if st.button("Cancel Clear"):
+
+            st.session_state.confirm_clear_session = False
+            st.rerun()

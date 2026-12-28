@@ -3,35 +3,35 @@ from qdrant_client import QdrantClient, models
 from config import QDRANT_DIR
 
 
-# Initialize local Qdrant database
+# Initialize Qdrant database
 client = QdrantClient(path=str(QDRANT_DIR))
 
-COLLECTION_NAME = "ncert_documents"
 
-
-def create_collection(vector_size):
+def get_collection_name(session_id):
     """
-    Create Qdrant collection if it doesn't exist.
+    Generate a unique collection name for each session.
     """
+    safe_session_id = session_id.replace("-", "_")
+    return f"session_{safe_session_id}"
 
-    if client.collection_exists(COLLECTION_NAME):
+
+def create_collection(collection_name, vector_size):
+
+    if client.collection_exists(collection_name):
         return
 
     client.create_collection(
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name,
         vectors_config=models.VectorParams(
             size=vector_size,
             distance=models.Distance.COSINE
         )
     )
 
-    print("Qdrant collection created successfully!")
+    print(f"Qdrant collection created: {collection_name}")
 
 
-def store_chunks(chunks, embeddings):
-    """
-    Store text chunks and their embeddings in Qdrant.
-    """
+def store_chunks(chunks, embeddings, session_id):
 
     if len(chunks) != len(embeddings):
         raise ValueError("Chunks and embeddings count do not match.")
@@ -39,9 +39,11 @@ def store_chunks(chunks, embeddings):
     if not chunks:
         return
 
+    collection_name = get_collection_name(session_id)
+
     vector_size = len(embeddings[0])
 
-    create_collection(vector_size)
+    create_collection(collection_name, vector_size)
 
     points = []
 
@@ -52,9 +54,11 @@ def store_chunks(chunks, embeddings):
             f'{chunk["chunk_index"]}'
         )
 
-        # Qdrant point IDs must be UUIDs or unsigned integers.
         import uuid
-        point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, point_id))
+
+        point_id = str(
+            uuid.uuid5(uuid.NAMESPACE_DNS, point_id)
+        )
 
         points.append(
             models.PointStruct(
@@ -74,24 +78,23 @@ def store_chunks(chunks, embeddings):
         )
 
     client.upsert(
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name,
         points=points,
         wait=True
     )
 
-    print(f"{len(points)} chunks stored successfully in Qdrant!")
+    print(f"{len(points)} chunks stored successfully!")
 
 
-def search_chunks(query_embedding, limit=5):
-    """
-    Search for relevant chunks using a query embedding.
-    """
+def search_chunks(query_embedding, session_id, limit=5):
 
-    if not client.collection_exists(COLLECTION_NAME):
+    collection_name = get_collection_name(session_id)
+
+    if not client.collection_exists(collection_name):
         return []
 
     results = client.query_points(
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name,
         query=query_embedding,
         limit=limit,
         with_payload=True
@@ -99,22 +102,24 @@ def search_chunks(query_embedding, limit=5):
 
     return results.points
 
-def delete_document_chunks(document_id):
-    """
-    Delete only the Qdrant chunks belonging to one PDF.
-    """
 
-    if not client.collection_exists(COLLECTION_NAME):
+def delete_document_chunks(document_id, session_id):
+
+    collection_name = get_collection_name(session_id)
+
+    if not client.collection_exists(collection_name):
         return
 
     client.delete(
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name,
         points_selector=models.FilterSelector(
             filter=models.Filter(
                 must=[
                     models.FieldCondition(
                         key="document_id",
-                        match=models.MatchValue(value=document_id)
+                        match=models.MatchValue(
+                            value=document_id
+                        )
                     )
                 ]
             )
@@ -123,3 +128,10 @@ def delete_document_chunks(document_id):
     )
 
     print(f"Chunks deleted for document: {document_id}")
+
+def delete_session_collection(session_id):
+    collection_name = get_collection_name(session_id)
+
+    if client.collection_exists(collection_name):
+        client.delete_collection(collection_name)
+        print(f"Session collection deleted: {collection_name}")

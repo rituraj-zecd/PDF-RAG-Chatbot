@@ -6,14 +6,11 @@ from config import get_api_key, EMBEDDING_MODEL
 from vector_db import search_chunks
 
 
-# Initialize Gemini client
+# Initialize Gemini
 client = genai.Client(api_key=get_api_key())
 
 
 def generate_query_embedding(question):
-    """
-    Convert student question into an embedding.
-    """
 
     response = client.models.embed_content(
         model=EMBEDDING_MODEL,
@@ -26,23 +23,20 @@ def generate_query_embedding(question):
     return response.embeddings[0].values
 
 
-def retrieve_context(question, limit=5):
-    """
-    Retrieve relevant chunks from Qdrant.
-    """
+def retrieve_context(question, session_id, limit=5):
 
-    # Step 1: Generate question embedding
+    # Generate question embedding
     query_embedding = generate_query_embedding(question)
 
-    # Step 2: Search Qdrant
+    # Search only the current user's collection
     results = search_chunks(
         query_embedding=query_embedding,
+        session_id=session_id,
         limit=limit
     )
 
     retrieved_chunks = []
 
-    # Step 3: Extract text and metadata
     for result in results:
 
         retrieved_chunks.append({

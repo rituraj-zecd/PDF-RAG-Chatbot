@@ -11,7 +11,7 @@ venv/
 .streamlit/secrets.toml
 
 # Uploaded PDFs
-documents/*.pdf
+documents/
 
 # Qdrant database
 qdrant_storage/
