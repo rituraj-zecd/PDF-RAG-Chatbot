@@ -11,7 +11,7 @@ IMAGE_MODEL = "gemini-3.5-flash-lite"
 def analyze_image(image, question):
 
     prompt = f"""
-    You are an NCERT educational assistant.
+    You are an helpful assistant.
 
     Analyze the uploaded image carefully.
     It may contain a textbook diagram, graph, map,
