@@ -397,8 +397,12 @@ if question:
 
                 if uploaded_image:
 
+                    image_bytes = uploaded_image.getvalue()
+                    mime_type = uploaded_image.type
+
                     answer = analyze_image(
-                        image=uploaded_image,
+                        image_bytes=image_bytes,
+                        mime_type=mime_type,
                         question=question
                     )
 
