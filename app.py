@@ -30,9 +30,6 @@ st.set_page_config(
 # SESSION MANAGEMENT
 # --------------------------------------------------
 
-# Keep the session ID in the URL so refreshing the
-# browser does not create a new session.
-
 if "session_id" not in st.query_params:
     st.query_params["session_id"] = str(uuid.uuid4())
 
@@ -49,6 +46,10 @@ if "pending_delete" not in st.session_state:
 
 if "confirm_clear_session" not in st.session_state:
     st.session_state.confirm_clear_session = False
+
+# Image uploader version
+if "image_uploader_version" not in st.session_state:
+    st.session_state.image_uploader_version = 0
 
 
 # --------------------------------------------------
@@ -88,7 +89,6 @@ def save_uploaded_files(uploaded_files):
 
         file_hash = hashlib.sha256(file_bytes).hexdigest()
 
-        # Clean the filename
         safe_name = re.sub(
             r"[^a-zA-Z0-9._-]",
             "_",
@@ -223,7 +223,6 @@ if pdf_files:
             ):
                 st.session_state.pending_delete = pdf_path.name
 
-        # Confirm individual PDF deletion
         if st.session_state.pending_delete == pdf_path.name:
 
             st.warning(
@@ -366,7 +365,7 @@ for message in st.session_state.chat_history:
 uploaded_image = st.file_uploader(
     "Upload an image (optional)",
     type=["png", "jpg", "jpeg"],
-    key="chat_image"
+    key=f"chat_image_{st.session_state.image_uploader_version}"
 )
 
 
@@ -379,7 +378,6 @@ question = st.chat_input("Ask your question...")
 
 if question:
 
-    # Display user question
     st.session_state.chat_history.append({
         "role": "user",
         "content": question
@@ -388,7 +386,9 @@ if question:
     with st.chat_message("user"):
         st.markdown(question)
 
-    # Generate assistant response
+    # Track whether the image was successfully processed
+    reset_image_uploader = False
+
     with st.chat_message("assistant"):
 
         with st.spinner("Generating answer..."):
@@ -455,6 +455,10 @@ if question:
                     "citations": citations
                 })
 
+                # Reset image only after successful image processing
+                if uploaded_image:
+                    reset_image_uploader = True
+
             except Exception as e:
 
                 error_message = f"Something went wrong: {e}"
@@ -467,6 +471,11 @@ if question:
                     "source": "Error",
                     "citations": []
                 })
+
+    # Create a fresh, empty image uploader
+    if reset_image_uploader:
+        st.session_state.image_uploader_version += 1
+        st.rerun()
 
 
 # --------------------------------------------------
